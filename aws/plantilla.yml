@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  EP3 JVY0101 - Servicios AWS del sistema de pedidos para vendedores de Instagram:
+  cola SQS (con cola de errores), funcion Lambda que la consume y API Gateway (HTTP API)
+  que expone y protege los microservicios desplegados en Docker Swarm (EC2).
+
+Parameters:
+  BackendHost:
+    Type: String
+    Description: IP publica del nodo manager de Docker Swarm (la detecta aws/provisionar.sh).
+  NombreRolLab:
+    Type: String
+    Default: LabRole
+    Description: Rol IAM ya existente en AWS Academy (en el laboratorio no se pueden crear roles).
+
+Resources:
+  # ------------------------------------------------------------
+  # Amazon SQS: cola principal + cola de errores (DLQ)
+  # ------------------------------------------------------------
+  ColaErrores:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: tienda-pedidos-dlq
+      MessageRetentionPeriod: 1209600   # 14 dias para revisar los mensajes fallidos
+
+  ColaPedidos:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: tienda-pedidos
+      VisibilityTimeout: 90             # mayor que el tiempo maximo de la Lambda
+      SqsManagedSseEnabled: true        # mensajes cifrados en reposo
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ColaErrores.Arn
+        maxReceiveCount: 3              # despues de 3 intentos fallidos va a la DLQ
+
+  # ------------------------------------------------------------
+  # AWS Lambda: consume la cola y registra la notificacion
+  # El codigo real esta en lambda/notificar_pedido.py; aws/provisionar.sh lo sube
+  # con "aws lambda update-function-code". Aqui va solo un codigo inicial.
+  # ------------------------------------------------------------
+  LogsLambda:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/tienda-notificar-pedido
+      RetentionInDays: 7
+
+  FuncionNotificar:
+    Type: AWS::Lambda::Function
+    DependsOn: LogsLambda
+    Properties:
+      FunctionName: tienda-notificar-pedido
+      Runtime: python3.13
+      Handler: notificar_pedido.handler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/${NombreRolLab}
+      Timeout: 15
+      MemorySize: 128
+      Environment:
+        Variables:
+          NOTIFICACIONES_URL: !Sub http://${BackendHost}:8086
+      Code:
+        ZipFile: |
+          def handler(event, context):
+              print("Codigo inicial: ejecuta aws/provisionar.sh para subir notificar_pedido.py")
+
+  DisparadorCola:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt ColaPedidos.Arn
+      FunctionName: !Ref FuncionNotificar
+      BatchSize: 1
+      Enabled: true
+
+  # ------------------------------------------------------------
+  # Amazon API Gateway (HTTP API): unica puerta de entrada publica
+  # Cada ruta /api/v1/<recurso> se reenvia al puerto de su microservicio en Swarm.
+  # ------------------------------------------------------------
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: tienda-api
+      ProtocolType: HTTP
+      Description: Entrada publica a los microservicios del sistema de pedidos
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type, Authorization]
+
+  EtapaApi:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10    # maximo 10 peticiones por segundo en promedio
+        ThrottlingBurstLimit: 20   # rafaga maxima: protege el backend de abusos
+
+  # --- /api/v1/productos -> puerto 8081 ---
+  IntegracionCatalogo:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8081/api/v1/productos
+      PayloadFormatVersion: "1.0"
+
+  IntegracionCatalogoProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8081/api/v1/productos/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaCatalogo:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/productos
+      Target: !Sub integrations/${IntegracionCatalogo}
+
+  RutaCatalogoProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/productos/{proxy+}
+      Target: !Sub integrations/${IntegracionCatalogoProxy}
+
+  # --- /api/v1/clientes -> puerto 8082 ---
+  IntegracionClientes:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8082/api/v1/clientes
+      PayloadFormatVersion: "1.0"
+
+  IntegracionClientesProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8082/api/v1/clientes/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaClientes:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/clientes
+      Target: !Sub integrations/${IntegracionClientes}
+
+  RutaClientesProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/clientes/{proxy+}
+      Target: !Sub integrations/${IntegracionClientesProxy}
+
+  # --- /api/v1/pedidos -> puerto 8083 ---
+  IntegracionPedidos:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8083/api/v1/pedidos
+      PayloadFormatVersion: "1.0"
+
+  IntegracionPedidosProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8083/api/v1/pedidos/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaPedidos:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/pedidos
+      Target: !Sub integrations/${IntegracionPedidos}
+
+  RutaPedidosProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/pedidos/{proxy+}
+      Target: !Sub integrations/${IntegracionPedidosProxy}
+
+  # --- /api/v1/pagos -> puerto 8084 ---
+  IntegracionPagos:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8084/api/v1/pagos
+      PayloadFormatVersion: "1.0"
+
+  IntegracionPagosProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8084/api/v1/pagos/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaPagos:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/pagos
+      Target: !Sub integrations/${IntegracionPagos}
+
+  RutaPagosProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/pagos/{proxy+}
+      Target: !Sub integrations/${IntegracionPagosProxy}
+
+  # --- /api/v1/despachos -> puerto 8085 ---
+  IntegracionDespachos:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8085/api/v1/despachos
+      PayloadFormatVersion: "1.0"
+
+  IntegracionDespachosProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8085/api/v1/despachos/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaDespachos:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/despachos
+      Target: !Sub integrations/${IntegracionDespachos}
+
+  RutaDespachosProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/despachos/{proxy+}
+      Target: !Sub integrations/${IntegracionDespachosProxy}
+
+  # --- /api/v1/notificaciones -> puerto 8086 ---
+  IntegracionNotificaciones:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8086/api/v1/notificaciones
+      PayloadFormatVersion: "1.0"
+
+  IntegracionNotificacionesProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8086/api/v1/notificaciones/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaNotificaciones:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/notificaciones
+      Target: !Sub integrations/${IntegracionNotificaciones}
+
+  RutaNotificacionesProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/notificaciones/{proxy+}
+      Target: !Sub integrations/${IntegracionNotificacionesProxy}
+
+  # --- /api/v1/auth -> puerto 8087 ---
+  IntegracionAuth:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8087/api/v1/auth
+      PayloadFormatVersion: "1.0"
+
+  IntegracionAuthProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8087/api/v1/auth/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaAuth:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/auth
+      Target: !Sub integrations/${IntegracionAuth}
+
+  RutaAuthProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/auth/{proxy+}
+      Target: !Sub integrations/${IntegracionAuthProxy}
+
+  # --- /api/v1/usuarios -> puerto 8087 ---
+  IntegracionUsuarios:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8087/api/v1/usuarios
+      PayloadFormatVersion: "1.0"
+
+  IntegracionUsuariosProxy:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub http://${BackendHost}:8087/api/v1/usuarios/{proxy}
+      PayloadFormatVersion: "1.0"
+
+  RutaUsuarios:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/usuarios
+      Target: !Sub integrations/${IntegracionUsuarios}
+
+  RutaUsuariosProxy:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: ANY /api/v1/usuarios/{proxy+}
+      Target: !Sub integrations/${IntegracionUsuariosProxy}
+
+Outputs:
+  ColaUrl:
+    Description: URL de la cola SQS (la usa Pedidos como SQS_QUEUE_URL)
+    Value: !Ref ColaPedidos
+  ColaErroresUrl:
+    Description: URL de la cola de errores
+    Value: !Ref ColaErrores
+  LambdaNombre:
+    Description: Nombre de la funcion Lambda
+    Value: !Ref FuncionNotificar
+  ApiUrl:
+    Description: URL publica de API Gateway
+    Value: !GetAtt Api.ApiEndpoint

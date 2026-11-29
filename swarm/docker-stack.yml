@@ -1,0 +1,216 @@
+# Stack del cluster Docker Swarm. Se despliega desde el nodo manager con:
+#   ./swarm/scripts/desplegar.sh      (o: docker stack deploy -c swarm/docker-stack.yml tienda)
+#
+# Las imagenes vienen del registro privado del cluster (127.0.0.1:5000), que corre como
+# servicio de Swarm y se publica en todos los nodos: asi los workers tambien pueden descargarlas.
+# Dentro de la red "backend" cada servicio encuentra a los otros por nombre (http://pedidos:8080):
+# ese es el descubrimiento de servicios de Swarm.
+
+version: "3.8"
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager   # los datos quedan en el disco del manager
+      restart_policy:
+        condition: any
+
+  catalogo:
+    image: 127.0.0.1:5000/catalogo:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/catalogo_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+    ports:
+      - "8081:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  clientes:
+    image: 127.0.0.1:5000/clientes:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/clientes_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+    ports:
+      - "8082:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  pedidos:
+    image: 127.0.0.1:5000/pedidos:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/pedidos_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+      CLIENTES_URL: "http://clientes:8080"
+      CATALOGO_URL: "http://catalogo:8080"
+      SQS_QUEUE_URL: "${SQS_QUEUE_URL:-}"
+      AWS_REGION: "${AWS_REGION:-us-east-1}"
+    ports:
+      - "8083:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  pagos:
+    image: 127.0.0.1:5000/pagos:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/pagos_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+      PEDIDOS_URL: "http://pedidos:8080"
+    ports:
+      - "8084:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  despachos:
+    image: 127.0.0.1:5000/despachos:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/despachos_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+      PEDIDOS_URL: "http://pedidos:8080"
+    ports:
+      - "8085:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  notificaciones:
+    image: 127.0.0.1:5000/notificaciones:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/notificaciones_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+      CLIENTES_URL: "http://clientes:8080"
+    ports:
+      - "8086:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+  autenticacion:
+    image: 127.0.0.1:5000/autenticacion:latest
+    environment:
+      SERVER_PORT: "8080"
+      SPRING_DATASOURCE_URL: "jdbc:mysql://mysql:3306/autenticacion_db?createDatabaseIfNotExist=true&allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=UTC"
+      SPRING_DATASOURCE_USERNAME: "root"
+      SPRING_DATASOURCE_PASSWORD: "${MYSQL_ROOT_PASSWORD:-duoc2026}"
+      JWT_SECRET: "${JWT_SECRET:-Q2xhdmVEZURlbW9QYXJhSmF2YU5vYmVDb25Eb2NrZXIyMDI2IQ==}"
+    ports:
+      - "8087:8080"
+    networks:
+      - backend
+    deploy:
+      replicas: 1
+      update_config:
+        parallelism: 1        # actualiza una replica a la vez (rolling update)
+        delay: 10s
+        order: start-first    # primero levanta la nueva y despues baja la antigua
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure # si MySQL aun no responde, Swarm reintenta
+        delay: 10s
+      resources:
+        limits:
+          memory: 512M
+
+networks:
+  backend:
+    driver: overlay
+
+volumes:
+  mysql-data:

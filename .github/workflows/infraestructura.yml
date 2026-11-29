@@ -1,0 +1,54 @@
+# Pipeline de la infraestructura: valida los archivos, provisiona los servicios AWS
+# con CloudFormation y despliega el stack en Docker Swarm.
+name: Infraestructura
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+jobs:
+  # ---------------------------------------------------------------
+  # Validacion: en cada push y pull request.
+  # ---------------------------------------------------------------
+  validar:
+    name: Validar plantilla, Lambda y stack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validar la plantilla CloudFormation
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint aws/plantilla.yml
+
+      - name: Validar el codigo de la Lambda
+        run: python3 -m py_compile lambda/notificar_pedido.py
+
+      - name: Validar el stack de Docker Swarm
+        run: docker compose -f swarm/docker-stack.yml config --quiet
+
+  # ---------------------------------------------------------------
+  # Provision de servicios cloud: solo cuando algo llega a main.
+  # Corre en el runner del nodo manager, que usa el rol de la instancia EC2.
+  # ---------------------------------------------------------------
+  provisionar:
+    name: Provisionar SQS, Lambda y API Gateway
+    needs: validar
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - name: Aplicar CloudFormation y subir la Lambda
+        run: bash aws/provisionar.sh
+
+  desplegar:
+    name: Desplegar el stack en Docker Swarm
+    needs: provisionar
+    runs-on: self-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker stack deploy
+        run: bash swarm/scripts/04-desplegar.sh

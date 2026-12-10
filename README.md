@@ -2,6 +2,12 @@
 
 Este repositorio despliega los 7 microservicios del sistema en un clúster **Docker Swarm** sobre AWS EC2. También crea con **CloudFormation** los servicios AWS que los conectan: una cola **SQS**, una función **Lambda** y **API Gateway**. Cada microservicio vive en su propio repositorio de la organización [jvy0101-pedidos-instagram](https://github.com/jvy0101-pedidos-instagram).
 
+## Diagrama de arquitectura
+
+![Arquitectura del sistema](docs/arquitectura.png)
+
+Archivo editable: [docs/diagrama-editable.drawio](docs/diagrama-editable.drawio), se abre con draw.io.
+
 ## Flujo completo de una compra
 
 ```
